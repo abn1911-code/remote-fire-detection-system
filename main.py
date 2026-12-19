@@ -1,3 +1,4 @@
+
 from machine import Pin, I2C, UART
 import dht
 import onewire
@@ -5,9 +6,9 @@ import ds18x20
 import time
 from i2c_lcd import I2cLcd
 
-# ==================================================
+# ============================================================
 # CONFIGURACION DE PINES
-# ==================================================
+# ============================================================
 
 DS_PIN = 15
 DHT_PIN = 4
@@ -19,12 +20,15 @@ SDA_PIN = 21
 SCL_PIN = 22
 
 # SIM800L - UART2
+# ESP32 GPIO17 (TX) -> SIM800L RXD
+# ESP32 GPIO16 (RX) <- SIM800L TXD
+
 GSM_TX_PIN = 17
 GSM_RX_PIN = 16
 GSM_BAUDRATE = 9600
 
-# REEMPLAZAR POR EL NUMERO DESTINO
-NUMERO_DESTINO = "+573022531802"
+# Numero de destino en formato internacional
+NUMERO_DESTINO = "+57XXXXXXXXXX"
 
 ROW_PINS = [13, 14, 25, 26]
 COL_PINS = [27, 32, 33, 23]
@@ -36,9 +40,9 @@ KEYS = [
     ["*", "0", "#", "D"]
 ]
 
-# ==================================================
+# ============================================================
 # UMBRALES INICIALES
-# ==================================================
+# ============================================================
 
 TEMP_ADVERTENCIA = 38.0
 TEMP_ALERTA = 40.0
@@ -46,9 +50,12 @@ TEMP_ALERTA = 40.0
 HUM_ADVERTENCIA = 40.0
 HUM_ALERTA = 35.0
 
-# ==================================================
+INTERVALO_LECTURA_MS = 2000
+INTERVALO_REINTENTO_SMS_MS = 60000
+
+# ============================================================
 # INICIALIZACION DE SALIDAS
-# ==================================================
+# ============================================================
 
 led = Pin(LED_PIN, Pin.OUT)
 buzzer = Pin(BUZZER_PIN, Pin.OUT)
@@ -56,9 +63,9 @@ buzzer = Pin(BUZZER_PIN, Pin.OUT)
 led.off()
 buzzer.off()
 
-# ==================================================
+# ============================================================
 # INICIO DS18B20
-# ==================================================
+# ============================================================
 
 ds_bus = ds18x20.DS18X20(
     onewire.OneWire(Pin(DS_PIN))
@@ -69,15 +76,17 @@ roms = ds_bus.scan()
 if not roms:
     raise Exception("DS18B20 no detectado en GPIO15")
 
-# ==================================================
+rom_ds18b20 = roms[0]
+
+# ============================================================
 # INICIO DHT22
-# ==================================================
+# ============================================================
 
 sensor_dht = dht.DHT22(Pin(DHT_PIN))
 
-# ==================================================
+# ============================================================
 # INICIO LCD I2C
-# ==================================================
+# ============================================================
 
 i2c = I2C(
     0,
@@ -100,9 +109,9 @@ lcd = I2cLcd(
     16
 )
 
-# ==================================================
+# ============================================================
 # INICIALIZACION SIM800L
-# ==================================================
+# ============================================================
 
 gsm = UART(
     2,
@@ -112,9 +121,16 @@ gsm = UART(
 )
 
 gsm_ready = False
+gsm_registrado = False
 
-# ESPERAR RESPUESTA DEL MODULO GSM
-def esperar_respuesta(texto, tiempo=3000):
+# ============================================================
+# RECEPCION DE RESPUESTAS AT
+# ============================================================
+
+def esperar_respuesta(textos_requeridos, tiempo=3000):
+
+    if isinstance(textos_requeridos, str):
+        textos_requeridos = [textos_requeridos]
 
     respuesta = ""
     inicio = time.ticks_ms()
@@ -131,159 +147,280 @@ def esperar_respuesta(texto, tiempo=3000):
                     "utf-8", "ignore"
                 )
 
-                if texto in respuesta:
+                if (
+                    "ERROR" in respuesta
+                    or "+CMS ERROR" in respuesta
+                    or "+CME ERROR" in respuesta
+                ):
+                    return False, respuesta
+
+                if all(
+                    texto in respuesta
+                    for texto in textos_requeridos
+                ):
                     return True, respuesta
 
-        time.sleep_ms(50)
+        time.sleep_ms(20)
 
     return False, respuesta
 
 
-# ENVIAR COMANDO AT
+def limpiar_buffer_gsm():
+
+    while gsm.any():
+        datos = gsm.read()
+
+        if not datos:
+            break
+
+
 def comando_at(comando, respuesta="OK", tiempo=3000):
 
-    if gsm.any():
-        gsm.read()
+    limpiar_buffer_gsm()
 
-    gsm.write(comando + "\r\n")
+    comando_bytes = (
+        comando + "\r\n"
+    ).encode("ascii")
 
-    return esperar_respuesta(respuesta, tiempo)
+    gsm.write(comando_bytes)
 
+    return esperar_respuesta(
+        respuesta,
+        tiempo
+    )
 
-# INICIALIZAR Y COMPROBAR SIM800L
+# ============================================================
+# COMPROBAR REGISTRO EN RED MOVIL
+# ============================================================
+
+def comprobar_registro_gsm():
+
+    global gsm_registrado
+
+    correcto, respuesta = comando_at(
+        "AT+CREG?",
+        "OK",
+        3000
+    )
+
+    if not correcto:
+        gsm_registrado = False
+        print("No fue posible consultar el registro GSM")
+        return False
+
+    # Estados:
+    # 1 = registrado en red local
+    # 5 = registrado en roaming
+
+    for linea in respuesta.splitlines():
+
+        if "+CREG:" in linea:
+
+            try:
+                datos = linea.split(":", 1)[1].strip()
+                campos = datos.split(",")
+
+                estado = int(
+                    campos[1].strip()
+                    if len(campos) > 1
+                    else campos[0].strip()
+                )
+
+                gsm_registrado = estado in (1, 5)
+
+                if gsm_registrado:
+                    print("SIM800L registrado en la red")
+                else:
+                    print("SIM800L sin registro en la red")
+
+                return gsm_registrado
+
+            except (ValueError, IndexError):
+                break
+
+    gsm_registrado = False
+
+    print("Respuesta CREG no reconocida:", respuesta)
+
+    return False
+
+# ============================================================
+# INICIALIZAR SIM800L
+# ============================================================
+
 def iniciar_gsm():
 
     global gsm_ready
+    global gsm_registrado
 
     print("Iniciando modulo SIM800L...")
 
-    # COMPROBAR COMUNICACION
+    gsm_ready = False
+    gsm_registrado = False
+
     conectado = False
 
+    # Comprobar comunicacion
     for intento in range(5):
 
-        correcto, respuesta = comando_at("AT")
+        correcto, respuesta = comando_at(
+            "AT",
+            "OK",
+            3000
+        )
 
         if correcto:
             conectado = True
             break
 
-        print("Esperando SIM800L...")
+        print("Esperando respuesta del SIM800L...")
         time.sleep_ms(1000)
 
     if not conectado:
-        print("Error: SIM800L no responde")
+        print("ERROR: SIM800L no responde")
         return False
 
-    # DESACTIVAR ECO
-    comando_at("ATE0")
-
-    # CONFIGURAR SMS EN MODO TEXTO
+    # Desactivar eco
     correcto, respuesta = comando_at(
-        "AT+CMGF=1"
+        "ATE0",
+        "OK",
+        3000
     )
 
     if not correcto:
-        print("Error configurando SMS")
+        print("Advertencia: no se pudo desactivar el eco")
+
+    # Comprobar tarjeta SIM
+    correcto, respuesta = comando_at(
+        "AT+CPIN?",
+        "OK",
+        3000
+    )
+
+    if not correcto or "READY" not in respuesta:
+        print("ERROR: SIM no lista o requiere PIN")
         return False
 
-    # CONFIGURAR JUEGO DE CARACTERES GSM
-    comando_at('AT+CSCS="GSM"')
+    # Configurar SMS en modo texto
+    correcto, respuesta = comando_at(
+        "AT+CMGF=1",
+        "OK",
+        3000
+    )
 
-    # COMPROBAR REGISTRO EN RED
-    registrado = False
+    if not correcto:
+        print("ERROR configurando modo SMS")
+        return False
 
+    # Configurar caracteres GSM
+    correcto, respuesta = comando_at(
+        'AT+CSCS="GSM"',
+        "OK",
+        3000
+    )
+
+    if not correcto:
+        print("ERROR configurando caracteres GSM")
+        return False
+
+    gsm_ready = True
+
+    # Buscar registro en la red durante 30 segundos
     print("Buscando red celular...")
 
     for intento in range(30):
 
-        correcto, respuesta = comando_at(
-            "AT+CREG?",
-            "OK",
-            2000
-        )
-
-        if (
-            ",1" in respuesta
-            or ",5" in respuesta
-        ):
-            registrado = True
-            break
+        if comprobar_registro_gsm():
+            return True
 
         time.sleep_ms(1000)
 
-    if registrado:
-        print("SIM800L registrado en la red")
-    else:
-        print("Advertencia: sin registro en red")
+    print("SIM800L responde, pero no se registro en la red")
+    print("Se comprobara nuevamente antes de enviar SMS")
 
-    # EL MODULO RESPONDE, AUNQUE LA RED
-    # TODAVIA NO ESTE DISPONIBLE.
-    gsm_ready = True
-
+    # El modulo esta configurado, aunque no tenga red.
     return True
 
-
-# ==================================================
+# ============================================================
 # ENVIO DE MENSAJES SMS
-# ==================================================
+# ============================================================
 
 def enviar_sms(mensaje):
 
     if not gsm_ready:
-        print("GSM no disponible")
+        print("GSM no inicializado")
+        return False
+
+    # Validar numero internacional
+    if (
+        not NUMERO_DESTINO.startswith("+")
+        or not NUMERO_DESTINO[1:].isdigit()
+        or len(NUMERO_DESTINO[1:]) < 8
+        or len(NUMERO_DESTINO[1:]) > 15
+    ):
+        print("ERROR: configure un numero E.164 valido")
+        return False
+
+    # Comprobar registro en red antes del envio
+    if not comprobar_registro_gsm():
+        print("SMS no enviado: SIM800L sin registro")
         return False
 
     print("Preparando envio SMS...")
 
-    # SOLICITAR DESTINATARIO
-    if gsm.any():
-        gsm.read()
+    limpiar_buffer_gsm()
 
-    gsm.write(
-        'AT+CMGS="{}"\r\n'.format(
-            NUMERO_DESTINO
-        )
+    comando = 'AT+CMGS="{}"\r\n'.format(
+        NUMERO_DESTINO
     )
 
-    # ESPERAR SIMBOLO >
+    gsm.write(comando.encode("ascii"))
+
+    # Esperar prompt de entrada de mensaje
     correcto, respuesta = esperar_respuesta(
-        ">", 5000
+        ">",
+        7000
     )
 
     if not correcto:
-        print("Error: no se obtuvo prompt SMS")
+        print("ERROR: SIM800L no solicito contenido SMS")
+        print(respuesta)
         return False
 
-    # ENVIAR TEXTO Y FINALIZAR CON CTRL+Z
-    gsm.write(mensaje)
+    # El mensaje de alerta utiliza caracteres ASCII
+    try:
+        mensaje_bytes = mensaje.encode("ascii")
+    except UnicodeError:
+        print("ERROR: el mensaje contiene caracteres no ASCII")
+        return False
+
+    # Enviar contenido y finalizar con Ctrl+Z
+    gsm.write(mensaje_bytes)
     gsm.write(bytes([26]))
 
-    # ESPERAR CONFIRMACION
+    # Esperar confirmacion completa.
+    # Ambas respuestas pueden llegar juntas.
     correcto, respuesta = esperar_respuesta(
-        "+CMGS:", 15000
+        ["+CMGS:", "OK"],
+        20000
     )
 
     if correcto:
-        # ESPERAR RESPUESTA FINAL OK
-        correcto, respuesta = esperar_respuesta(
-            "OK", 5000
-        )
+        print("SMS aceptado por el SIM800L:", respuesta)
+        return True
 
-        if correcto:
-            print("SMS enviado correctamente")
-            return True
-
-    print("Error enviando SMS:", respuesta)
+    print("ERROR enviando SMS:", respuesta)
 
     return False
 
-
-# ==================================================
+# ============================================================
 # CONFIGURACION TECLADO
-# ==================================================
+# ============================================================
 
-filas = [Pin(p, Pin.OUT) for p in ROW_PINS]
+filas = [
+    Pin(p, Pin.OUT)
+    for p in ROW_PINS
+]
 
 columnas = [
     Pin(p, Pin.IN, Pin.PULL_DOWN)
@@ -296,22 +433,23 @@ for fila in filas:
 modo = None
 entrada = ""
 
-# ==================================================
+# ============================================================
 # FUNCIONES DE PANTALLA
-# ==================================================
+# ============================================================
 
 def mostrar(linea1="", linea2=""):
 
     lcd.clear()
+
     lcd.move_to(0, 0)
     lcd.putstr(str(linea1)[:16])
+
     lcd.move_to(0, 1)
     lcd.putstr(str(linea2)[:16])
 
-
-# ==================================================
+# ============================================================
 # LECTURA TECLADO
-# ==================================================
+# ============================================================
 
 def leer_teclado():
 
@@ -329,6 +467,13 @@ def leer_teclado():
 
                 tecla = KEYS[i][j]
 
+                # Antirrebote
+                time.sleep_ms(30)
+
+                if not columna.value():
+                    continue
+
+                # Esperar liberacion de tecla
                 inicio = time.ticks_ms()
 
                 while columna.value():
@@ -350,10 +495,9 @@ def leer_teclado():
 
     return None
 
-
-# ==================================================
+# ============================================================
 # PROCESAMIENTO TECLAS
-# ==================================================
+# ============================================================
 
 def procesar_tecla(tecla):
 
@@ -477,10 +621,9 @@ def procesar_tecla(tecla):
 
         mostrar("A:Temp B:Hum", "C:Ver umbrales")
 
-
-# ==================================================
+# ============================================================
 # EVALUAR CONDICIONES AMBIENTALES
-# ==================================================
+# ============================================================
 
 def evaluar_estado(temp, hum):
 
@@ -498,10 +641,9 @@ def evaluar_estado(temp, hum):
 
     return "NORMAL"
 
-
-# ==================================================
+# ============================================================
 # ACTUALIZAR SALIDAS
-# ==================================================
+# ============================================================
 
 def actualizar_salidas(estado):
 
@@ -520,27 +662,58 @@ def actualizar_salidas(estado):
         led.off()
         buzzer.off()
 
+# ============================================================
+# LEER SENSORES
+# ============================================================
 
-# ==================================================
+def leer_sensores():
+
+    # Iniciar conversion del DS18B20
+    ds_bus.convert_temp()
+
+    # Esperar conversion
+    time.sleep_ms(750)
+
+    temperatura = ds_bus.read_temp(
+        rom_ds18b20
+    )
+
+    # El DHT22 proporciona la humedad relativa
+    sensor_dht.measure()
+
+    humedad = sensor_dht.humidity()
+
+    # Validar lecturas
+    if temperatura < -55 or temperatura > 125:
+        raise Exception("Lectura DS18B20 fuera de rango")
+
+    if humedad < 0 or humedad > 100:
+        raise Exception("Lectura DHT22 fuera de rango")
+
+    return temperatura, humedad
+
+# ============================================================
 # INICIO DEL SISTEMA
-# ==================================================
+# ============================================================
 
 print("Sistema de monitoreo iniciado")
-print("Temperatura: DHT22 en GPIO4")
-print("DS18B20 detectado en GPIO15")
+print("Temperatura: DS18B20 en GPIO15")
+print("Humedad: DHT22 en GPIO4")
+print("SIM800L: UART2 TX17/RX16")
 
 iniciar_gsm()
 
 mostrar("Sistema iniciado", "A:Temp B:Hum")
 time.sleep_ms(1500)
 
-# GUARDAR ESTADO ANTERIOR
-estado_anterior = None
+alerta_sms_confirmada = False
+ultimo_intento_sms = None
 
+ultima_lectura = time.ticks_ms()
 
-# ==================================================
+# ============================================================
 # BUCLE PRINCIPAL
-# ==================================================
+# ============================================================
 
 while True:
 
@@ -550,74 +723,106 @@ while True:
     if tecla is not None:
         procesar_tecla(tecla)
 
-    try:
+    # LEER SENSORES CADA 2 SEGUNDOS
+    ahora = time.ticks_ms()
 
-        # LEER TEMPERATURA Y HUMEDAD
-        sensor_dht.measure()
+    if time.ticks_diff(
+        ahora, ultima_lectura
+    ) >= INTERVALO_LECTURA_MS:
 
-        temperatura = sensor_dht.temperature()
-        humedad = sensor_dht.humidity()
+        ultima_lectura = ahora
 
-        # EVALUAR ESTADO
-        estado = evaluar_estado(
-            temperatura,
-            humedad
-        )
+        try:
 
-        # ACTUALIZAR LED Y BUZZER
-        actualizar_salidas(estado)
+            temperatura, humedad = leer_sensores()
 
-        # ENVIAR SMS SOLO AL ENTRAR EN ALERTA
-        if (
-            estado == "ALERTA"
-            and estado_anterior != "ALERTA"
-        ):
-
-            print("CONDICION DE INCENDIO DETECTADA")
-
-            mostrar("ALERTA INCENDIO", "Enviando SMS...")
-
-            enviado = enviar_sms(
-                "ALERTA INCENDIO"
+            # EVALUAR ESTADO
+            estado = evaluar_estado(
+                temperatura,
+                humedad
             )
 
-            if enviado:
-                print("Notificacion SMS confirmada")
-            else:
-                print("No se pudo enviar el SMS")
+            # ACTUALIZAR LED Y BUZZER
+            actualizar_salidas(estado)
 
-        # ACTUALIZAR ESTADO ANTERIOR
-        estado_anterior = estado
+            # REINICIAR NOTIFICACION AL SALIR DE ALERTA
+            if estado != "ALERTA":
 
-        # MOSTRAR DATOS
-        print("-----------------------------")
-        print("Temperatura DHT22:", temperatura, "C")
-        print("Humedad DHT22:", humedad, "%")
-        print("Temp advertencia:", TEMP_ADVERTENCIA)
-        print("Temp alerta:", TEMP_ALERTA)
-        print("Hum advertencia:", HUM_ADVERTENCIA)
-        print("Hum alerta:", HUM_ALERTA)
-        print("Estado:", estado)
+                alerta_sms_confirmada = False
+                ultimo_intento_sms = None
 
-        # ACTUALIZAR LCD
-        if modo is None:
+            # ENVIAR SMS AL ENTRAR EN ALERTA
+            # REINTENTAR CADA 60 SEGUNDOS SI FALLA
 
-            mostrar(
-                "T:{:.1f}C H:{:.0f}%".format(
-                    temperatura,
-                    humedad
-                ),
-                estado
-            )
+            if (
+                estado == "ALERTA"
+                and not alerta_sms_confirmada
+            ):
 
-    except Exception as error:
+                puede_reintentar = (
+                    ultimo_intento_sms is None
+                    or time.ticks_diff(
+                        ahora, ultimo_intento_sms
+                    ) >= INTERVALO_REINTENTO_SMS_MS
+                )
 
-        print("Error leyendo sensores:", error)
+                if puede_reintentar:
 
-        led.off()
-        buzzer.off()
+                    print("CONDICION DE INCENDIO DETECTADA")
 
-        if modo is None:
-            mostrar("Error leyendo", "Sensores")
+                    ultimo_intento_sms = ahora
 
-    time.sleep_ms(200)
+                    if modo is None:
+                        mostrar(
+                            "ALERTA INCENDIO",
+                            "Enviando SMS..."
+                        )
+
+                    enviado = enviar_sms(
+                        "ALERTA INCENDIO"
+                    )
+
+                    if enviado:
+
+                        alerta_sms_confirmada = True
+
+                        print("SMS aceptado por el SIM800L")
+
+                    else:
+
+                        print(
+                            "Fallo SMS; se reintentara en 60 segundos"
+                        )
+
+            # MOSTRAR DATOS
+            print("-----------------------------")
+            print("Temperatura DS18B20:", temperatura, "C")
+            print("Humedad DHT22:", humedad, "%")
+            print("Temp advertencia:", TEMP_ADVERTENCIA)
+            print("Temp alerta:", TEMP_ALERTA)
+            print("Hum advertencia:", HUM_ADVERTENCIA)
+            print("Hum alerta:", HUM_ALERTA)
+            print("Estado:", estado)
+
+            # ACTUALIZAR LCD
+            if modo is None:
+
+                mostrar(
+                    "T:{:.1f}C H:{:.0f}%".format(
+                        temperatura,
+                        humedad
+                    ),
+                    estado
+                )
+
+        except Exception as error:
+
+            print("Error leyendo sensores:", error)
+
+            led.off()
+            buzzer.off()
+
+            if modo is None:
+                mostrar("Error leyendo", "Sensores")
+
+    time.sleep_ms(50)
